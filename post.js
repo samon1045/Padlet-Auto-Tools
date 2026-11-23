@@ -1,6 +1,68 @@
 const fs = require("fs");
+const path = require("path");
+const { sleep, setEditableValue } = require("./utils");
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function resolveLocalGifPath() {
+  const candidates = [
+    path.join(__dirname, "_______ (3).gif"),
+    path.join(__dirname, "_______.gif"),
+    path.join(__dirname, "image.gif")
+  ];
+
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return p;
+    }
+  }
+
+  return null;
+}
+
+async function dismissAnyDialog(page) {
+  const closed = await page.evaluate(() => {
+    const bodyText = document.body ? document.body.innerText || "" : "";
+    const hasError =
+      bodyText.includes("添付ファイルの読み込み中にエラーが発生しました") ||
+      bodyText.includes("ファイルのアップロード中にエラーが発生しました") ||
+      bodyText.includes("写真をアップロードできませんでした");
+
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+
+    if (hasError) {
+      const okOrCancel = btns.find((b) => {
+        const r = b.getBoundingClientRect();
+        const t = (b.innerText || "").trim();
+        return (
+          r.width > 0 &&
+          r.height > 0 &&
+          (t === "OK" ||
+            t === "キャンセル" ||
+            t.includes("キャンセル") ||
+            t.toLowerCase() === "ok" ||
+            t.toLowerCase().includes("cancel"))
+        );
+      });
+      if (okOrCancel) {
+        okOrCancel.click();
+        return true;
+      }
+    }
+
+    return false;
+  });
+
+  if (closed) {
+    await sleep(600);
+  }
+  return closed;
+}
+
+async function closeStrayPickers(page) {
+  // 絵文字ピッカーや検索モーダルが開いていたら閉じる
+  await page.keyboard.press("Escape").catch(() => {});
+  await sleep(250);
+  await dismissAnyDialog(page);
+}
 
 async function detectSections(page) {
   return page.evaluate(() => {
@@ -11,16 +73,17 @@ async function detectSections(page) {
     for (const btn of addBtns) {
       const rect = btn.getBoundingClientRect();
       const text = (btn.innerText || "").trim();
-      const aria = btn.getAttribute("aria-label") || "";
-      const cls = typeof btn.className === "string" ? btn.className : "";
+      const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
+      const cls = typeof btn.className === "string" ? btn.className.toLowerCase() : "";
       if (
         (text === "+" ||
-          aria.includes("Add") ||
+          aria.includes("add") ||
           aria.includes("追加") ||
           cls.includes("add")) &&
         rect.y > 0 &&
-        rect.y < 400 &&
-        rect.width > 0
+        rect.y < 380 &&
+        rect.width > 0 &&
+        rect.height > 0
       ) {
         count++;
       }
@@ -38,18 +101,20 @@ async function clickSectionAddButton(page, targetIdx) {
     for (const btn of addBtns) {
       const rect = btn.getBoundingClientRect();
       const text = (btn.innerText || "").trim();
-      const aria = btn.getAttribute("aria-label") || "";
-      const cls = typeof btn.className === "string" ? btn.className : "";
+      const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
+      const cls = typeof btn.className === "string" ? btn.className.toLowerCase() : "";
       if (
         (text === "+" ||
-          aria.includes("Add") ||
+          aria.includes("add") ||
           aria.includes("追加") ||
           cls.includes("add")) &&
         rect.y > 0 &&
-        rect.y < 400 &&
-        rect.width > 0
+        rect.y < 380 &&
+        rect.width > 0 &&
+        rect.height > 0
       ) {
         if (count === idx) {
+          btn.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
           btn.click();
           return true;
         }
@@ -60,85 +125,38 @@ async function clickSectionAddButton(page, targetIdx) {
   }, targetIdx);
 }
 
-async function createSinglePost(page, { sectionIndex, totalSections, message, gifFilePath }) {
-  let clickedAdd = false;
-  if (totalSections > 0) {
-    clickedAdd = await clickSectionAddButton(page, sectionIndex);
-  }
+async function attachGifSafely(page, gifPath) {
+  if (!gifPath || !fs.existsSync(gifPath)) return;
 
-  if (!clickedAdd) {
-    clickedAdd = await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
-      for (const b of btns) {
-        const rect = b.getBoundingClientRect();
-        const t = (b.innerText || "").trim();
-        const a = (b.getAttribute("aria-label") || "").toLowerCase();
-        if (
-          rect.width > 0 &&
-          rect.height > 0 &&
-          (t === "+" ||
-            a.includes("add") ||
-            a.includes("create") ||
-            a.includes("追加") ||
-            a.includes("投稿"))
-        ) {
-          b.click();
-          return true;
-        }
-      }
-      return false;
-    });
-  }
-
-  if (!clickedAdd) {
-    throw new Error("投稿追加ボタンが見つかりませんでした");
-  }
-
-  await sleep(1500);
-
-  const editables = page.locator('div[contenteditable="true"], textarea, input[type="text"]');
-  const editableCount = await editables.count();
-  if (editableCount === 0) {
-    throw new Error("投稿入力欄が見つかりませんでした");
-  }
-
-  const textToType = message || "test";
-  if (editableCount === 1) {
-    const target = editables.first();
-    await target.click();
-    await target.fill(textToType);
-  } else {
-    await editables.nth(0).click();
-    await editables.nth(0).fill(textToType);
-    await sleep(250);
-    await editables.nth(editableCount - 1).click();
-    await editables.nth(editableCount - 1).fill(textToType);
-  }
-
-  await sleep(700);
-
-  if (gifFilePath && fs.existsSync(gifFilePath)) {
+  try {
     const fileInput = page.locator('input[type="file"]').first();
     if ((await fileInput.count()) > 0) {
-      await fileInput.setInputFiles(gifFilePath);
-      await sleep(2200);
+      await fileInput.setInputFiles(gifPath, { timeout: 6000 });
+      await sleep(1800);
+      await dismissAnyDialog(page);
     }
+  } catch (_) {
+    await dismissAnyDialog(page).catch(() => {});
   }
+}
+
+async function clickPublishButton(page) {
+  await dismissAnyDialog(page);
 
   const pubClicked = await page.evaluate(() => {
     const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
     for (const b of buttons) {
+      if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
       const t = (b.innerText || "").trim();
       const a = (b.getAttribute("aria-label") || "").toLowerCase();
       const testid = (b.getAttribute("data-testid") || "").toLowerCase();
-      const cls = typeof b.className === "string" ? b.className : "";
+      const cls = typeof b.className === "string" ? b.className.toLowerCase() : "";
       const rect = b.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0 && rect.x > window.innerWidth / 2) {
         if (
           t.includes("公開") ||
           t.includes("Publish") ||
           t.includes("送信") ||
-          t.includes("投稿") ||
           a.includes("publish") ||
           a.includes("submit") ||
           a.includes("send") ||
@@ -156,26 +174,64 @@ async function createSinglePost(page, { sectionIndex, totalSections, message, gi
   });
 
   if (!pubClicked) {
-    await page.keyboard.press("Control+Enter");
+    await page.keyboard.press("Control+Enter").catch(() => {});
   }
 
-  await sleep(3000);
+  await sleep(2200);
+  await dismissAnyDialog(page);
 }
 
-async function runPosts(page, { message, gifFilePath, repeat }) {
+async function createSinglePost(page, { sectionIndex, totalSections, titleMessage, customMessage, gifPath }) {
+  await closeStrayPickers(page);
+
+  let clickedAdd = false;
+  if (totalSections > 0) {
+    clickedAdd = await clickSectionAddButton(page, sectionIndex);
+  } else {
+    clickedAdd = await clickSectionAddButton(page, 0);
+  }
+
+  if (!clickedAdd) {
+    throw new Error("投稿追加ボタンが見つかりませんでした");
+  }
+
+  await sleep(1500);
+
+  const editables = page.locator(
+    'div[contenteditable="true"]:visible, textarea:visible, input[type="text"]:visible'
+  );
+  const editableCount = await editables.count();
+  if (editableCount === 0) {
+    throw new Error("投稿入力欄が見つかりませんでした");
+  }
+
+  await setEditableValue(editables.nth(0), titleMessage);
+  if (editableCount > 1) {
+    await setEditableValue(editables.nth(1), customMessage);
+  }
+
+  await sleep(700);
+  await attachGifSafely(page, gifPath);
+  await clickPublishButton(page);
+}
+
+async function runPosts(page, { message, repeat }) {
   const logs = [];
   const detectedSections = await detectSections(page);
-  const effectiveSections = detectedSections > 0 ? detectedSections : 1;
+  const loopSections = Math.max(detectedSections, 1);
+  const gifPath = resolveLocalGifPath();
+  const textVal = message || "test";
 
-  for (let s = 0; s < effectiveSections; s++) {
-    const sectionName = `Section ${s + 1}`;
-    for (let i = 1; i <= repeat; i++) {
+  for (let i = 1; i <= repeat; i++) {
+    for (let secIdx = 0; secIdx < loopSections; secIdx++) {
+      const sectionName = `Section ${secIdx + 1}`;
       try {
         await createSinglePost(page, {
-          sectionIndex: s,
+          sectionIndex: secIdx,
           totalSections: detectedSections,
-          message,
-          gifFilePath
+          titleMessage: textVal,
+          customMessage: textVal,
+          gifPath
         });
         logs.push({
           type: "post",
@@ -186,6 +242,7 @@ async function runPosts(page, { message, gifFilePath, repeat }) {
           timestamp: new Date().toISOString()
         });
       } catch (err) {
+        await closeStrayPickers(page).catch(() => {});
         logs.push({
           type: "post",
           section: sectionName,
@@ -195,12 +252,18 @@ async function runPosts(page, { message, gifFilePath, repeat }) {
           timestamp: new Date().toISOString()
         });
       }
-      await sleep(800);
+      await sleep(900);
+    }
+
+    // 次の周回へ行く前に一度リロードして画面状態をリセット（参考コードのラウンド方式）
+    if (i < repeat) {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+      await sleep(3500);
     }
   }
 
   return {
-    detectedSections: effectiveSections,
+    detectedSections: loopSections,
     logs
   };
 }
